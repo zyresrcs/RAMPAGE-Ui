@@ -2,7 +2,7 @@
 -- Set LIBRARY_URL to the raw link of RAMPAGEUILIBRARYv3_1.lua.
 
 -- Library loader
-local LIBRARY_URL = "https://raw.githubusercontent.com/zyresrcs/RAMPAGEUilibrary/refs/heads/main/RAMPAGEUILIBRARYv3_1.lua"
+local LIBRARY_URL = "https://raw.githubusercontent.com/zyresrcs/RAMPAGE-Ui/refs/heads/main/RAMPAGEUILIBRARYv3.lua"
 
 local okGet, source = pcall(game.HttpGet, game, LIBRARY_URL)
 assert(okGet and type(source) == "string" and #source > 1000, "[Example] Could not download the library: " .. tostring(source) .. "\nCheck LIBRARY_URL")
