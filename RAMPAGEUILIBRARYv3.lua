@@ -83,7 +83,7 @@ local HttpService      = game:GetService("HttpService")
 -- Library: global state.
 --   Windows : every live window (parents and children); used by the theme, cursor/guard and Unload logic
 --   Extras  : open dialogs, watermarks, the notification host and the in-memory config store
-local Library = { Windows = {}, Extras = { Dialogs = {}, Watermarks = {}, Memory = {} }, Version = "3.1.3" }
+local Library = { Windows = {}, Extras = { Dialogs = {}, Watermarks = {}, Memory = {} }, Version = "3.1.4" }
 Library.__index = Library
 
 -- Icon system (see "Icons" below). Library.Icons lets you register your own names:
@@ -3402,14 +3402,6 @@ function Window:AddConfigTab(name)
 	local tab = self:AddTab(name or "Config", { Icon = "save" })
 	local page = tab:AddPage("Configs", { Columns = 2 })
 
-	local menu = page:AddSection("Menu", { Column = 2, Icon = "keyboard" })
-	menu:AddKeybind({
-		Name = "Menu Key", Default = self.ToggleKey, Mode = "Press", Flag = "menu_key", Tooltip = "Key that shows/hides this window",
-		OnChanged = function(bind)
-			self:SetToggleKey(bind)
-		end,
-	})
-
 	local cfg = page:AddSection("Configs", { Column = 1 })
 	local nameBox = cfg:AddTextBox({ Name = "Config Name", Placeholder = "my config" })
 	local dropdown = cfg:AddDropdown({ Name = "Saved Configs", Options = self:ListConfigs(), Search = true, MaxVisible = 5 })
@@ -3479,6 +3471,8 @@ function Window:AddConfigTab(name)
 		Name = "Menu Key",
 		Default = self.ToggleKey,
 		Mode = "Press",
+		Flag = "menu_key",
+		Tooltip = "Key that shows/hides this window",
 		OnChanged = function(bind)
 			if bind.EnumType == Enum.KeyCode and bind ~= Enum.KeyCode.Unknown then
 				self.ToggleKey = bind
@@ -3561,7 +3555,225 @@ function Window:AddThemeTab(name)
 		Title = "Info",
 		Content = "Colors and opacity apply to the main window and to every child panel.",
 	})
+	self._themeOpacity = opacity
+
+	-- Saved (custom) themes: stored as <ConfigFolder>/themes/<name>.json, or in memory without a file API.
+	local saved = page:AddSection("Saved Themes", { Column = 2, Icon = "save" })
+	local nameBox = saved:AddTextBox({ Name = "Theme Name", Placeholder = "my theme" })
+	local list = saved:AddDropdown({ Name = "My Themes", Options = self:ListThemes(), Search = true, MaxVisible = 5 })
+	local function refreshThemes()
+		list:SetOptions(self:ListThemes())
+	end
+	-- The typed name wins; otherwise the selected one.
+	local function chosen()
+		local typed = cleanName(nameBox:Get())
+		if typed then
+			return typed
+		end
+		return list:Get()
+	end
+	local function report(ok, err, okMessage)
+		Library:Notify({
+			Title = "Theme",
+			Content = ok and okMessage or tostring(err or "Something went wrong."),
+			Type = ok and "success" or "error",
+		})
+	end
+	local function needName()
+		Library:Notify({ Title = "Theme", Content = "Type a name or select a theme first.", Type = "warning" })
+	end
+	saved:AddButton({ Name = "Save Theme", Text = "Save", Callback = function()
+		local target = chosen()
+		if not target then
+			needName()
+			return
+		end
+		local ok, err = self:SaveTheme(target)
+		report(ok, err, "Saved theme '" .. target .. "'.")
+		refreshThemes()
+		if ok then
+			list:Set(target, true)
+		end
+	end })
+	saved:AddButton({ Name = "Load Theme", Text = "Load", Callback = function()
+		local target = chosen()
+		if not target then
+			needName()
+			return
+		end
+		local ok, err = self:LoadTheme(target)
+		report(ok, err, "Loaded theme '" .. target .. "'.")
+	end })
+	saved:AddButton({ Name = "Delete Theme", Text = "Delete", Callback = function()
+		local target = chosen()
+		if not target then
+			needName()
+			return
+		end
+		Library:Dialog({
+			Title = "Delete theme?",
+			Content = "'" .. target .. "' will be permanently removed.",
+			Buttons = {
+				{ Text = "Cancel" },
+				{ Text = "Delete", Callback = function()
+					local ok, err = self:DeleteTheme(target)
+					report(ok, err, "Deleted theme '" .. target .. "'.")
+					list:Set(nil, true)
+					refreshThemes()
+				end },
+			},
+		})
+	end })
+	saved:AddButton({ Name = "Refresh List", Text = "Refresh", Callback = refreshThemes })
 	return tab
+end
+
+-- ---- Saved themes API ------------------------------------------------
+local function themeFolder(window)
+	return window.ConfigFolder .. "/themes"
+end
+
+local function colorToHex(c)
+	return string.format("#%02X%02X%02X", math.round(c.R * 255), math.round(c.G * 255), math.round(c.B * 255))
+end
+
+local function hexToColor(text)
+	local clean = string.gsub(tostring(text), "[#%s]", "")
+	if #clean == 6 then
+		local r, g, b = tonumber(clean:sub(1, 2), 16), tonumber(clean:sub(3, 4), 16), tonumber(clean:sub(5, 6), 16)
+		if r and g and b then
+			return Color3.fromRGB(r, g, b)
+		end
+	end
+	return nil
+end
+
+-- Returns { Colors = { Accent = "#RRGGBB", ... }, Opacity = n } for the active theme.
+function Window:GetTheme()
+	local data = { Colors = {}, Opacity = Library.Opacity }
+	for _, key in ipairs(Library.ThemeKeys) do
+		data.Colors[key] = colorToHex(Theme[key])
+	end
+	return data
+end
+
+-- Applies a table produced by GetTheme (missing keys keep their current color).
+function Window:ApplyThemeData(data)
+	if typeof(data) ~= "table" then
+		return false
+	end
+	local colors = {}
+	for _, key in ipairs(Library.ThemeKeys) do
+		local parsed = typeof(data.Colors) == "table" and hexToColor(data.Colors[key])
+		colors[key] = parsed or Theme[key]
+	end
+	Library:ApplyTheme(colors)
+	if tonumber(data.Opacity) then
+		Library:SetOpacity(data.Opacity)
+		if self._themeOpacity then
+			self._themeOpacity:Set(Library.Opacity, true)
+		end
+	end
+	return true
+end
+
+function Window:SaveTheme(name)
+	local clean = cleanName(name)
+	if not clean then
+		return false, "Invalid theme name"
+	end
+	local json = HttpService:JSONEncode(self:GetTheme())
+	if hasFiles() then
+		return pcall(function()
+			if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
+				if not isfolder(self.ConfigFolder) then
+					makefolder(self.ConfigFolder)
+				end
+				if not isfolder(themeFolder(self)) then
+					makefolder(themeFolder(self))
+				end
+			end
+			writefile(themeFolder(self) .. "/" .. clean .. ".json", json)
+		end)
+	end
+	local store = Library.Extras.Memory[themeFolder(self)] or {}
+	Library.Extras.Memory[themeFolder(self)] = store
+	store[clean] = json
+	return true
+end
+
+function Window:LoadTheme(name)
+	local clean = cleanName(name)
+	if not clean then
+		return false, "Invalid theme name"
+	end
+	local json
+	if hasFiles() then
+		local path = themeFolder(self) .. "/" .. clean .. ".json"
+		local ok, content = pcall(function()
+			if typeof(isfile) == "function" and not isfile(path) then
+				return nil
+			end
+			return readfile(path)
+		end)
+		json = ok and content or nil
+	else
+		local store = Library.Extras.Memory[themeFolder(self)]
+		json = store and store[clean]
+	end
+	if not json then
+		return false, "Theme not found"
+	end
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(json)
+	end)
+	if not ok or typeof(data) ~= "table" then
+		return false, "Theme file is corrupted"
+	end
+	self:ApplyThemeData(data)
+	return true
+end
+
+function Window:DeleteTheme(name)
+	local clean = cleanName(name)
+	if not clean then
+		return false, "Invalid theme name"
+	end
+	if hasFiles() and typeof(delfile) == "function" then
+		return pcall(function()
+			delfile(themeFolder(self) .. "/" .. clean .. ".json")
+		end)
+	end
+	local store = Library.Extras.Memory[themeFolder(self)]
+	if store and store[clean] then
+		store[clean] = nil
+		return true
+	end
+	return false, "Theme not found"
+end
+
+-- Sorted array of saved theme names.
+function Window:ListThemes()
+	local names = {}
+	if hasFiles() and typeof(listfiles) == "function" then
+		pcall(function()
+			if typeof(isfolder) == "function" and not isfolder(themeFolder(self)) then
+				return
+			end
+			for _, path in ipairs(listfiles(themeFolder(self))) do
+				local found = string.match(path, "([^/\\]+)%.json$")
+				if found then
+					table.insert(names, found)
+				end
+			end
+		end)
+	else
+		for name in pairs(Library.Extras.Memory[themeFolder(self)] or {}) do
+			table.insert(names, name)
+		end
+	end
+	table.sort(names)
+	return names
 end
 
 -- ====================================================================
