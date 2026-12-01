@@ -4286,5 +4286,5 @@ end
 return Library
 
 --- made by : l8z4
---- [zyresrcs.github.io/procard/](https://zyresrcs.github.io/procard/)
+--- https://zyresrcs.github.io/procard/
 --- https://discord.gg/cs7Jhuqaxd
