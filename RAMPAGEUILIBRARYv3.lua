@@ -61,6 +61,10 @@
 		- Selected / OnSelected are editable theme keys. Library:SetOpacity() applies to every window, child windows included.
 		- Theme pickers stay in sync across windows; Reset also restores the opacity.
 
+	What is new in 3.2:
+		- Autoload: Config tab and Theme tab can mark a config / theme to load automatically on startup.
+		  Window:SetAutoload(kind, name), GetAutoload(kind), LoadAutoload(kind) with kind = "config" or "theme".
+
 	Notes:
 		- Elements with a Flag are stored in Window.Flags[flag] and saved/loaded by the config system.
 		- Keybind modes: "Press" -> Callback(), "Hold" -> Callback(held), "Toggle" -> Callback(active).
@@ -83,7 +87,7 @@ local HttpService      = game:GetService("HttpService")
 -- Library: global state.
 --   Windows : every live window (parents and children); used by the theme, cursor/guard and Unload logic
 --   Extras  : open dialogs, watermarks, the notification host and the in-memory config store
-local Library = { Windows = {}, Extras = { Dialogs = {}, Watermarks = {}, Memory = {} }, Version = "3.1.4" }
+local Library = { Windows = {}, Extras = { Dialogs = {}, Watermarks = {}, Memory = {} }, Version = "3.2.0" }
 Library.__index = Library
 
 -- Icon system (see "Icons" below). Library.Icons lets you register your own names:
@@ -3397,6 +3401,87 @@ function Window:ListConfigs()
 	return names
 end
 
+-- ---- Autoload (config / theme applied automatically on startup) -----
+-- kind = "config" | "theme". The chosen name is stored in <ConfigFolder>/autoload_<kind>.txt
+-- (or in memory when the executor has no file API).
+local function autoloadPath(window, kind)
+	return window.ConfigFolder .. "/autoload_" .. kind .. ".txt"
+end
+
+-- Sets the autoload name for a kind. name = nil clears it.
+function Window:SetAutoload(kind, name)
+	kind = string.lower(tostring(kind))
+	if kind ~= "config" and kind ~= "theme" then
+		return false, "Invalid autoload kind"
+	end
+	local clean = name ~= nil and cleanName(name) or nil
+	if name ~= nil and not clean then
+		return false, "Invalid name"
+	end
+	if hasFiles() then
+		return pcall(function()
+			if typeof(isfolder) == "function" and typeof(makefolder) == "function" and not isfolder(self.ConfigFolder) then
+				makefolder(self.ConfigFolder)
+			end
+			writefile(autoloadPath(self, kind), clean or "")
+		end)
+	end
+	local store = Library.Extras.Memory[self.ConfigFolder .. "/autoload"] or {}
+	Library.Extras.Memory[self.ConfigFolder .. "/autoload"] = store
+	store[kind] = clean
+	return true
+end
+
+-- Returns the autoload name for a kind (or nil).
+function Window:GetAutoload(kind)
+	kind = string.lower(tostring(kind))
+	if hasFiles() then
+		local path = autoloadPath(self, kind)
+		local ok, content = pcall(function()
+			if typeof(isfile) == "function" and not isfile(path) then
+				return nil
+			end
+			return readfile(path)
+		end)
+		if ok and typeof(content) == "string" then
+			return cleanName(content)
+		end
+		return nil
+	end
+	local store = Library.Extras.Memory[self.ConfigFolder .. "/autoload"]
+	return store and store[kind] or nil
+end
+
+-- Applies the autoload(s). kind = "theme", "config" or nil (theme first, then config). Returns true if something was loaded.
+function Window:LoadAutoload(kind, silent)
+	local loaded = false
+	local kinds = kind and { string.lower(tostring(kind)) } or { "theme", "config" }
+	for _, k in ipairs(kinds) do
+		local target = self:GetAutoload(k)
+		if target then
+			local ok, err
+			if k == "theme" then
+				ok, err = self:LoadTheme(target)
+			else
+				ok, err = self:LoadConfig(target)
+			end
+			if ok then
+				loaded = true
+				if not silent then
+					Library:Notify({
+						Title = "Autoload",
+						Content = "Loaded " .. k .. " '" .. target .. "'.",
+						Type = "success",
+					})
+				end
+			else
+				warn("[RAMPAGEUILIBRARY] Autoload " .. k .. " failed: " .. tostring(err))
+			end
+		end
+	end
+	return loaded
+end
+
 -- Adds a ready-made tab to save, load and delete configs, rebind the menu key and unload the UI.
 function Window:AddConfigTab(name)
 	local tab = self:AddTab(name or "Config", { Icon = "save" })
@@ -3465,6 +3550,29 @@ function Window:AddConfigTab(name)
 	end })
 	cfg:AddButton({ Name = "Refresh List", Text = "Refresh", Callback = refresh })
 
+	-- Autoload: the chosen config is loaded automatically every time the script runs.
+	local auto = page:AddSection("Autoload", { Column = 1, Icon = "rotate-cw" })
+	local autoLabel = auto:AddLabel("")
+	local function refreshAuto()
+		autoLabel:Set("Autoload: " .. (self:GetAutoload("config") or "none"))
+	end
+	refreshAuto()
+	auto:AddButton({ Name = "Set Autoload", Text = "Set", Tooltip = "Loads this config automatically on startup", Callback = function()
+		local chosen = target()
+		if not chosen then
+			Library:Notify({ Title = "Autoload", Content = "Type a name or select a config first.", Type = "warning" })
+			return
+		end
+		local ok, err = self:SetAutoload("config", chosen)
+		report(ok, err, "Autoload set to '" .. chosen .. "'.")
+		refreshAuto()
+	end })
+	auto:AddButton({ Name = "Clear Autoload", Text = "Clear", Callback = function()
+		local ok, err = self:SetAutoload("config", nil)
+		report(ok, err, "Autoload cleared.")
+		refreshAuto()
+	end })
+
 	local ui = page:AddSection("Interface", { Column = 2 })
 	local menuKey
 	menuKey = ui:AddKeybind({
@@ -3498,6 +3606,14 @@ function Window:AddConfigTab(name)
 		Content = hasFiles() and ("Configs are saved in the <b>" .. self.ConfigFolder .. "</b> folder.")
 			or "Your executor has no file API, so configs only last for this session.",
 	})
+
+	-- Run the config autoload shortly after startup, so elements created after this tab already exist.
+	-- (You can also call Window:LoadAutoload("config") yourself at the end of your script.)
+	task.delay(0.75, function()
+		if self.Gui and self.Gui.Parent then
+			self:LoadAutoload("config")
+		end
+	end)
 	return tab
 end
 
@@ -3625,6 +3741,36 @@ function Window:AddThemeTab(name)
 		})
 	end })
 	saved:AddButton({ Name = "Refresh List", Text = "Refresh", Callback = refreshThemes })
+
+	-- Autoload: the chosen theme is applied automatically every time the script runs.
+	local auto = page:AddSection("Autoload", { Column = 2, Icon = "rotate-cw" })
+	local autoLabel = auto:AddLabel("")
+	local function refreshAuto()
+		autoLabel:Set("Autoload: " .. (self:GetAutoload("theme") or "none"))
+	end
+	refreshAuto()
+	auto:AddButton({ Name = "Set Autoload", Text = "Set", Tooltip = "Applies this theme automatically on startup", Callback = function()
+		local target = chosen()
+		if not target then
+			needName()
+			return
+		end
+		local ok, err = self:SetAutoload("theme", target)
+		report(ok, err, "Autoload set to '" .. target .. "'.")
+		refreshAuto()
+	end })
+	auto:AddButton({ Name = "Clear Autoload", Text = "Clear", Callback = function()
+		local ok, err = self:SetAutoload("theme", nil)
+		report(ok, err, "Autoload cleared.")
+		refreshAuto()
+	end })
+
+	-- Apply the theme autoload right away (live recolor handles elements created later).
+	task.defer(function()
+		if self.Gui and self.Gui.Parent then
+			self:LoadAutoload("theme", true)
+		end
+	end)
 	return tab
 end
 
