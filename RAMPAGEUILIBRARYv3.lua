@@ -61,9 +61,12 @@
 		- Selected / OnSelected are editable theme keys. Library:SetOpacity() applies to every window, child windows included.
 		- Theme pickers stay in sync across windows; Reset also restores the opacity.
 
-	What is new in 3.2:
-		- Autoload: Config tab and Theme tab can mark a config / theme to load automatically on startup.
-		  Window:SetAutoload(kind, name), GetAutoload(kind), LoadAutoload(kind) with kind = "config" or "theme".
+	What is new in 3.2.0:
+		- Section:AddTree({ Name, Height, RowHeight, Indent, OnClick, OnRightClick, OnToggle }): tree view element. The owner passes a flat node list
+		  with :SetNodes({ { Id, Text, Depth, HasChildren, Expanded, Selected, Primary, Muted, Bold } }); :Reveal(id) scrolls a node into view.
+		- Library:ContextMenu({ Title, Position, Items }): themed right-click menu with sub menus, separators, headers, icons, danger and disabled items.
+		  Library:CloseContextMenu(), Library:PointInContextMenu(position).
+		- Library:Dialog accepts Input = { Default, Placeholder } (a text box; button callbacks receive the text). Library:Prompt(opts) wraps it.
 
 	Notes:
 		- Elements with a Flag are stored in Window.Flags[flag] and saved/loaded by the config system.
@@ -2093,6 +2096,148 @@ function Section:AddList(opts)
 	return register(self, api, frame, opts)
 end
 
+-- Tree view: scrollable list of nodes with indentation, expand arrows, selection highlight and right click.
+-- opts: Name (optional title), Height (default 200), RowHeight (default 20), Indent (default 12), Empty (text shown when there are no nodes),
+--       OnClick(id, info), OnRightClick(id, position, info), OnToggle(id, expanded)
+--       info = { Ctrl = bool, Shift = bool }; position = raw mouse position (hand it to Library:ContextMenu).
+-- A node is { Id, Text, Depth, HasChildren, Expanded, Selected, Primary, Muted, Bold }.
+-- The element only draws what it is given: the owner keeps the data and calls :SetNodes(list) after every change.
+-- Returns :SetNodes(list), :Reveal(id), :GetCanvasPosition(), :SetHeight(pixels)
+function Section:AddTree(opts)
+	opts = opts or {}
+	local rowHeight = opts.RowHeight or 20
+	local indent = opts.Indent or 12
+	local titleHeight = (opts.Name and opts.Name ~= "") and 20 or 0
+	local frame = new("Frame", {
+		Size = UDim2.new(1, -8, 0, (opts.Height or 200) + titleHeight + 6), BackgroundColor3 = Theme.Row, BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
+	}, self.Container)
+	stroke(frame, Theme.Stroke, 0.7)
+	if titleHeight > 0 then
+		new("TextLabel", {
+			Position = UDim2.fromOffset(8, 0), Size = UDim2.new(1, -16, 0, 20), BackgroundTransparency = 1, Font = Theme.Font,
+			Text = string.upper(opts.Name), TextSize = 11, TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, frame)
+	end
+	local listFrame = new("ScrollingFrame", {
+		Position = UDim2.fromOffset(4, titleHeight + 3), Size = UDim2.new(1, -8, 1, -(titleHeight + 6)), BackgroundColor3 = Theme.Background,
+		BackgroundTransparency = 0.4, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.Stroke,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	}, frame)
+	corner(listFrame, 3)
+	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, listFrame)
+
+	local api = {}
+	local nodes = {}
+	local indexOf = {} -- [id] = position in nodes
+
+	local function modifiers()
+		local ctrl = UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.RightControl)
+		local shift = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+		return { Ctrl = ctrl, Shift = shift }
+	end
+
+	local function build()
+		local savedCanvas = listFrame.CanvasPosition
+		for _, child in ipairs(listFrame:GetChildren()) do
+			if child:IsA("GuiObject") then
+				child:Destroy()
+			end
+		end
+		indexOf = {}
+		if #nodes == 0 then
+			new("TextLabel", {
+				Size = UDim2.new(1, 0, 0, rowHeight), BackgroundTransparency = 1, Font = Enum.Font.Gotham, Text = opts.Empty or "Nothing to show.",
+				TextSize = 10, TextColor3 = Theme.TextDim, LayoutOrder = 1,
+			}, listFrame)
+		end
+		for index, node in ipairs(nodes) do
+			indexOf[node.Id] = index
+			local primary = node.Primary == true
+			local marked = primary or node.Selected == true
+			local depth = node.Depth or 0
+			local textColor = primary and Theme.OnSelected or (node.Muted and Theme.TextDim or Theme.Text)
+			local row = new("TextButton", {
+				Size = UDim2.new(1, 0, 0, rowHeight), LayoutOrder = index, BackgroundColor3 = primary and Theme.Selected or Theme.Accent,
+				BackgroundTransparency = marked and (primary and 0 or 0.45) or 1, Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+			}, listFrame)
+			local left = 3 + depth * indent
+			if node.HasChildren then
+				local arrow = new("TextButton", {
+					Position = UDim2.fromOffset(left, 0), Size = UDim2.fromOffset(14, rowHeight), BackgroundTransparency = 1,
+					Font = Theme.Font, Text = node.Expanded and "v" or ">", TextSize = 10, AutoButtonColor = false,
+					TextColor3 = primary and Theme.OnSelected or Theme.TextDim,
+				}, row)
+				arrow.MouseButton1Click:Connect(function()
+					safe(opts.OnToggle, node.Id, not node.Expanded)
+				end)
+			end
+			new("TextLabel", {
+				Position = UDim2.fromOffset(left + 16, 0), Size = UDim2.new(1, -(left + 20), 1, 0), BackgroundTransparency = 1,
+				Font = node.Bold and Theme.Font or Enum.Font.Gotham, Text = tostring(node.Text or ""), TextSize = 10, TextColor3 = textColor,
+				TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+			}, row)
+			row.MouseEnter:Connect(function()
+				calibrate(row)
+				if not marked then
+					row.BackgroundColor3 = Theme.RowAlt
+					row.BackgroundTransparency = 0
+				end
+			end)
+			row.MouseLeave:Connect(function()
+				if not marked then
+					row.BackgroundTransparency = 1
+				end
+			end)
+			row.MouseButton1Click:Connect(function()
+				safe(opts.OnClick, node.Id, modifiers())
+			end)
+			row.MouseButton2Click:Connect(function()
+				safe(opts.OnRightClick, node.Id, UserInputService:GetMouseLocation(), modifiers())
+			end)
+		end
+		task.delay(0.03, function()
+			if listFrame.Parent then
+				listFrame.CanvasPosition = savedCanvas
+			end
+		end)
+	end
+
+	-- Replaces every node. The scroll position is kept.
+	function api:SetNodes(list)
+		nodes = list or {}
+		build()
+	end
+	-- Scrolls so that the node with this id is visible (centered when it was out of view).
+	function api:Reveal(id)
+		local index = indexOf[id]
+		if not index then
+			return
+		end
+		task.delay(0.05, function()
+			if not listFrame.Parent then
+				return
+			end
+			local top = (index - 1) * rowHeight
+			local view = listFrame.AbsoluteWindowSize.Y
+			local current = listFrame.CanvasPosition.Y
+			if top < current or top + rowHeight > current + view then
+				listFrame.CanvasPosition = Vector2.new(0, math.max(0, top - view * 0.5 + rowHeight * 0.5))
+			end
+		end)
+	end
+	function api:GetCanvasPosition()
+		return listFrame.CanvasPosition
+	end
+	function api:SetHeight(pixels)
+		frame.Size = UDim2.new(1, -8, 0, pixels + titleHeight + 6)
+	end
+
+	build()
+	return register(self, api, frame, opts)
+end
+
 -- Color picker: swatch on the row, saturation/value square + hue bar + hex box in a popup.
 -- opts: Name, Default (Color3), Callback(color)
 function Section:AddColorPicker(opts)
@@ -3401,87 +3546,6 @@ function Window:ListConfigs()
 	return names
 end
 
--- ---- Autoload (config / theme applied automatically on startup) -----
--- kind = "config" | "theme". The chosen name is stored in <ConfigFolder>/autoload_<kind>.txt
--- (or in memory when the executor has no file API).
-local function autoloadPath(window, kind)
-	return window.ConfigFolder .. "/autoload_" .. kind .. ".txt"
-end
-
--- Sets the autoload name for a kind. name = nil clears it.
-function Window:SetAutoload(kind, name)
-	kind = string.lower(tostring(kind))
-	if kind ~= "config" and kind ~= "theme" then
-		return false, "Invalid autoload kind"
-	end
-	local clean = name ~= nil and cleanName(name) or nil
-	if name ~= nil and not clean then
-		return false, "Invalid name"
-	end
-	if hasFiles() then
-		return pcall(function()
-			if typeof(isfolder) == "function" and typeof(makefolder) == "function" and not isfolder(self.ConfigFolder) then
-				makefolder(self.ConfigFolder)
-			end
-			writefile(autoloadPath(self, kind), clean or "")
-		end)
-	end
-	local store = Library.Extras.Memory[self.ConfigFolder .. "/autoload"] or {}
-	Library.Extras.Memory[self.ConfigFolder .. "/autoload"] = store
-	store[kind] = clean
-	return true
-end
-
--- Returns the autoload name for a kind (or nil).
-function Window:GetAutoload(kind)
-	kind = string.lower(tostring(kind))
-	if hasFiles() then
-		local path = autoloadPath(self, kind)
-		local ok, content = pcall(function()
-			if typeof(isfile) == "function" and not isfile(path) then
-				return nil
-			end
-			return readfile(path)
-		end)
-		if ok and typeof(content) == "string" then
-			return cleanName(content)
-		end
-		return nil
-	end
-	local store = Library.Extras.Memory[self.ConfigFolder .. "/autoload"]
-	return store and store[kind] or nil
-end
-
--- Applies the autoload(s). kind = "theme", "config" or nil (theme first, then config). Returns true if something was loaded.
-function Window:LoadAutoload(kind, silent)
-	local loaded = false
-	local kinds = kind and { string.lower(tostring(kind)) } or { "theme", "config" }
-	for _, k in ipairs(kinds) do
-		local target = self:GetAutoload(k)
-		if target then
-			local ok, err
-			if k == "theme" then
-				ok, err = self:LoadTheme(target)
-			else
-				ok, err = self:LoadConfig(target)
-			end
-			if ok then
-				loaded = true
-				if not silent then
-					Library:Notify({
-						Title = "Autoload",
-						Content = "Loaded " .. k .. " '" .. target .. "'.",
-						Type = "success",
-					})
-				end
-			else
-				warn("[RAMPAGEUILIBRARY] Autoload " .. k .. " failed: " .. tostring(err))
-			end
-		end
-	end
-	return loaded
-end
-
 -- Adds a ready-made tab to save, load and delete configs, rebind the menu key and unload the UI.
 function Window:AddConfigTab(name)
 	local tab = self:AddTab(name or "Config", { Icon = "save" })
@@ -3550,29 +3614,6 @@ function Window:AddConfigTab(name)
 	end })
 	cfg:AddButton({ Name = "Refresh List", Text = "Refresh", Callback = refresh })
 
-	-- Autoload: the chosen config is loaded automatically every time the script runs.
-	local auto = page:AddSection("Autoload", { Column = 1, Icon = "rotate-cw" })
-	local autoLabel = auto:AddLabel("")
-	local function refreshAuto()
-		autoLabel:Set("Autoload: " .. (self:GetAutoload("config") or "none"))
-	end
-	refreshAuto()
-	auto:AddButton({ Name = "Set Autoload", Text = "Set", Tooltip = "Loads this config automatically on startup", Callback = function()
-		local chosen = target()
-		if not chosen then
-			Library:Notify({ Title = "Autoload", Content = "Type a name or select a config first.", Type = "warning" })
-			return
-		end
-		local ok, err = self:SetAutoload("config", chosen)
-		report(ok, err, "Autoload set to '" .. chosen .. "'.")
-		refreshAuto()
-	end })
-	auto:AddButton({ Name = "Clear Autoload", Text = "Clear", Callback = function()
-		local ok, err = self:SetAutoload("config", nil)
-		report(ok, err, "Autoload cleared.")
-		refreshAuto()
-	end })
-
 	local ui = page:AddSection("Interface", { Column = 2 })
 	local menuKey
 	menuKey = ui:AddKeybind({
@@ -3606,14 +3647,6 @@ function Window:AddConfigTab(name)
 		Content = hasFiles() and ("Configs are saved in the <b>" .. self.ConfigFolder .. "</b> folder.")
 			or "Your executor has no file API, so configs only last for this session.",
 	})
-
-	-- Run the config autoload shortly after startup, so elements created after this tab already exist.
-	-- (You can also call Window:LoadAutoload("config") yourself at the end of your script.)
-	task.delay(0.75, function()
-		if self.Gui and self.Gui.Parent then
-			self:LoadAutoload("config")
-		end
-	end)
 	return tab
 end
 
@@ -3741,36 +3774,6 @@ function Window:AddThemeTab(name)
 		})
 	end })
 	saved:AddButton({ Name = "Refresh List", Text = "Refresh", Callback = refreshThemes })
-
-	-- Autoload: the chosen theme is applied automatically every time the script runs.
-	local auto = page:AddSection("Autoload", { Column = 2, Icon = "rotate-cw" })
-	local autoLabel = auto:AddLabel("")
-	local function refreshAuto()
-		autoLabel:Set("Autoload: " .. (self:GetAutoload("theme") or "none"))
-	end
-	refreshAuto()
-	auto:AddButton({ Name = "Set Autoload", Text = "Set", Tooltip = "Applies this theme automatically on startup", Callback = function()
-		local target = chosen()
-		if not target then
-			needName()
-			return
-		end
-		local ok, err = self:SetAutoload("theme", target)
-		report(ok, err, "Autoload set to '" .. target .. "'.")
-		refreshAuto()
-	end })
-	auto:AddButton({ Name = "Clear Autoload", Text = "Clear", Callback = function()
-		local ok, err = self:SetAutoload("theme", nil)
-		report(ok, err, "Autoload cleared.")
-		refreshAuto()
-	end })
-
-	-- Apply the theme autoload right away (live recolor handles elements created later).
-	task.defer(function()
-		if self.Gui and self.Gui.Parent then
-			self:LoadAutoload("theme", true)
-		end
-	end)
 	return tab
 end
 
@@ -4415,7 +4418,28 @@ function Library:Dialog(opts)
 		Text = tostring(opts.Content or ""), RichText = true, TextSize = 11, TextColor3 = Theme.TextDim, TextWrapped = true,
 		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = 2,
 	}, box)
-	local buttonRow = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = 3 }, box)
+	-- Optional text input (opts.Input = { Default, Placeholder }). Button callbacks receive its text.
+	local inputBox, confirmAction
+	if typeof(opts.Input) == "table" then
+		inputBox = new("TextBox", {
+			Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = Theme.Off, Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = Theme.Text,
+			PlaceholderText = opts.Input.Placeholder or "", PlaceholderColor3 = Theme.TextDim, Text = tostring(opts.Input.Default or ""),
+			ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = 3,
+		}, box)
+		corner(inputBox, 4)
+		padding(inputBox, 8, 8)
+		inputBox.FocusLost:Connect(function(enterPressed)
+			if enterPressed and confirmAction then
+				confirmAction()
+			end
+		end)
+		task.defer(function()
+			if inputBox.Parent then
+				inputBox:CaptureFocus()
+			end
+		end)
+	end
+	local buttonRow = new("Frame", { Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, LayoutOrder = 4 }, box)
 	new("UIListLayout", {
 		FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right,
 		VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
@@ -4456,12 +4480,258 @@ function Library:Dialog(opts)
 		button.MouseLeave:Connect(function()
 			tween(button, { BackgroundColor3 = primary and Theme.Selected or Theme.Off })
 		end)
-		button.MouseButton1Click:Connect(function()
+		local function activate()
 			api:Close()
-			safe(info.Callback)
+			safe(info.Callback, inputBox and inputBox.Text or nil)
+		end
+		if primary then
+			confirmAction = activate
+		end
+		button.MouseButton1Click:Connect(activate)
+	end
+	api.Box = inputBox
+	return api
+end
+
+-- Text prompt: a dialog with one text box. opts: Title, Content, Default, Placeholder, ConfirmText, CancelText, Icon, Callback(text)
+function Library:Prompt(opts)
+	opts = opts or {}
+	return Library:Dialog({
+		Title = opts.Title, Content = opts.Content or "", Icon = opts.Icon,
+		Input = { Default = opts.Default, Placeholder = opts.Placeholder },
+		Buttons = {
+			{ Text = opts.CancelText or "Cancel" },
+			{ Text = opts.ConfirmText or "OK", Callback = function(text)
+				safe(opts.Callback, text)
+			end },
+		},
+	})
+end
+
+-- ====================================================================
+-- Context menu
+-- ====================================================================
+-- closeMenu: destroys the open context menu (if any) and its connections. Only one menu is open at a time.
+local function closeMenu()
+	local menu = Library.Extras.Menu
+	if not menu then
+		return
+	end
+	Library.Extras.Menu = nil
+	for _, connection in ipairs(menu.Connections) do
+		pcall(function()
+			connection:Disconnect()
 		end)
 	end
-	return api
+	if menu.Gui then
+		pcall(function()
+			menu.Gui:Destroy()
+		end)
+	end
+end
+
+function Library:CloseContextMenu()
+	closeMenu()
+end
+
+-- True when a raw screen position (e.g. UserInputService:GetMouseLocation()) is over the open context menu.
+function Library:PointInContextMenu(position)
+	local menu = Library.Extras.Menu
+	return menu ~= nil and menu.Contains(position)
+end
+
+-- Right-click menu at a screen position. opts:
+--   Title      optional header line
+--   Position   Vector2 (raw mouse position, default = current mouse position)
+--   Items      array of { Text, Icon, Callback, Danger, Disabled, Items = { sub menu } }
+--              or { Separator = true } or { Header = "text" }
+-- Clicking outside or pressing Escape closes it. Returns { Close, Contains }.
+function Library:ContextMenu(opts)
+	opts = opts or {}
+	closeMenu()
+	local gui = new("ScreenGui", {
+		Name = "RAMPAGEUILIBRARY_Menu", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 220,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, getGuiParent())
+	local menu = { Gui = gui, Connections = {} }
+	Library.Extras.Menu = menu
+
+	local ROW, SEP, HEAD = 22, 7, 18
+	local DANGER = Color3.fromRGB(235, 90, 90)
+	local levels = {}
+
+	local function screenSize()
+		local size = gui.AbsoluteSize
+		if size.X < 50 or size.Y < 50 then
+			local camera = workspace.CurrentCamera
+			size = camera and camera.ViewportSize or Vector2.new(1280, 720)
+		end
+		return size
+	end
+
+	local function closeFrom(level)
+		for i = #levels, level, -1 do
+			local frame = levels[i]
+			levels[i] = nil
+			if frame then
+				frame:Destroy()
+			end
+		end
+	end
+
+	local build
+	-- build: draws one menu level at (x, y) in ScreenGui space. altX = x to use instead when it would not fit on the right.
+	build = function(items, x, y, level, altX, title)
+		closeFrom(level)
+		local list = {}
+		if title and title ~= "" then
+			table.insert(list, { Header = title })
+		end
+		for _, item in ipairs(items) do
+			table.insert(list, item)
+		end
+		local width, height = 150, 6
+		for _, item in ipairs(list) do
+			if item.Separator then
+				height += SEP
+			elseif item.Header then
+				height += HEAD
+				width = math.max(width, #tostring(item.Header) * 6.6 + 24)
+			else
+				height += ROW
+				width = math.max(width, #tostring(item.Text or "") * 6.2 + (item.Icon and 54 or 38) + (item.Items and 12 or 0))
+			end
+		end
+		width = math.min(width, 280)
+		local size = screenSize()
+		if altX and x + width > size.X - 4 then
+			x = altX - width
+		end
+		x = math.clamp(x, 4, math.max(size.X - width - 4, 4))
+		y = math.clamp(y, 4, math.max(size.Y - height - 4, 4))
+
+		local frame = new("Frame", {
+			Position = UDim2.fromOffset(math.floor(x + 0.5), math.floor(y + 0.5)), Size = UDim2.fromOffset(width, height),
+			BackgroundColor3 = Theme.Background, BorderSizePixel = 0, ZIndex = level,
+		}, gui)
+		corner(frame, 4)
+		stroke(frame, Theme.Stroke, 0.3)
+		padding(frame, 3, 3, 3, 3)
+		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+		levels[level] = frame
+
+		local hovered
+		for index, item in ipairs(list) do
+			if item.Separator then
+				local holder = new("Frame", { Size = UDim2.new(1, 0, 0, SEP), BackgroundTransparency = 1, LayoutOrder = index, ZIndex = level }, frame)
+				new("Frame", {
+					AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 4, 0.5, 0), Size = UDim2.new(1, -8, 0, 1),
+					BackgroundColor3 = Theme.Stroke, BackgroundTransparency = 0.4, BorderSizePixel = 0, ZIndex = level,
+				}, holder)
+			elseif item.Header then
+				local headLabel = new("TextLabel", {
+					Size = UDim2.new(1, 0, 0, HEAD), BackgroundTransparency = 1, Font = Theme.Font, Text = string.upper(tostring(item.Header)),
+					TextSize = 10, TextColor3 = Theme.Accent, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+					LayoutOrder = index, ZIndex = level,
+				}, frame)
+				padding(headLabel, 6, 6)
+			else
+				local disabled = item.Disabled == true
+				local row = new("TextButton", {
+					Size = UDim2.new(1, 0, 0, ROW), LayoutOrder = index, BackgroundColor3 = Theme.RowAlt, BackgroundTransparency = 1,
+					Text = "", AutoButtonColor = false, BorderSizePixel = 0, Active = not disabled, ZIndex = level,
+				}, frame)
+				corner(row, 3)
+				local textX = 8
+				local textColor = item.Danger and DANGER or (disabled and Theme.TextDim or Theme.Text)
+				if item.Icon and item.Icon ~= "" then
+					icon(row, item.Icon, {
+						AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 6, 0.5, 0), Size = UDim2.fromOffset(12, 12),
+						ImageColor3 = item.Danger and DANGER or Theme.TextDim, ZIndex = level,
+					})
+					textX = 24
+				end
+				new("TextLabel", {
+					Position = UDim2.fromOffset(textX, 0), Size = UDim2.new(1, -(textX + (item.Items and 18 or 6)), 1, 0), BackgroundTransparency = 1,
+					Font = Enum.Font.GothamMedium, Text = tostring(item.Text or ""), TextSize = 11, TextColor3 = textColor,
+					TextTransparency = disabled and 0.4 or 0, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+					ZIndex = level,
+				}, row)
+				if item.Items then
+					new("TextLabel", {
+						AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -5, 0, 0), Size = UDim2.fromOffset(10, ROW), BackgroundTransparency = 1,
+						Font = Theme.Font, Text = ">", TextSize = 10, TextColor3 = Theme.TextDim, ZIndex = level,
+					}, row)
+				end
+				local function openSub()
+					local rowPos = row.AbsolutePosition - gui.AbsolutePosition
+					build(item.Items, frame.AbsolutePosition.X - gui.AbsolutePosition.X + frame.AbsoluteSize.X - 2, rowPos.Y - 3, level + 1,
+						frame.AbsolutePosition.X - gui.AbsolutePosition.X + 2)
+				end
+				row.MouseEnter:Connect(function()
+					calibrate(row)
+					if disabled then
+						return
+					end
+					if hovered and hovered ~= row then
+						hovered.BackgroundTransparency = 1
+					end
+					hovered = row
+					row.BackgroundTransparency = 0
+					if item.Items then
+						openSub()
+					else
+						closeFrom(level + 1)
+					end
+				end)
+				row.MouseButton1Click:Connect(function()
+					if disabled then
+						return
+					end
+					if item.Items then
+						openSub()
+					else
+						closeMenu()
+						safe(item.Callback)
+					end
+				end)
+			end
+		end
+	end
+
+	local origin = opts.Position or UserInputService:GetMouseLocation()
+	origin = origin - guiOffset(gui)
+	build(opts.Items or {}, origin.X + 2, origin.Y + 2, 1, nil, opts.Title)
+
+	function menu.Contains(position)
+		local local_ = position - guiOffset(gui)
+		for _, frame in ipairs(levels) do
+			if inside(frame, local_) then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- Connected one frame later so the click that opened the menu does not close it right away.
+	task.defer(function()
+		if Library.Extras.Menu ~= menu then
+			return
+		end
+		table.insert(menu.Connections, UserInputService.InputBegan:Connect(function(input)
+			if input.KeyCode == Enum.KeyCode.Escape then
+				closeMenu()
+				return
+			end
+			if isPointerDown(input) or input.UserInputType == Enum.UserInputType.MouseButton2 then
+				if not menu.Contains(UserInputService:GetMouseLocation()) then
+					closeMenu()
+				end
+			end
+		end))
+	end)
+
+	return { Close = closeMenu, Contains = menu.Contains }
 end
 
 -- ====================================================================
@@ -4616,6 +4886,7 @@ end
 
 -- Destroys every window, notification, dialog and watermark created by the library.
 function Library:Unload()
+	closeMenu()
 	for _, window in ipairs(table.clone(self.Windows)) do
 		pcall(function()
 			window:Destroy()
