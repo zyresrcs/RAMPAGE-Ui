@@ -228,6 +228,30 @@ local function new(class, props, parent)
 	return inst
 end
 
+-- colorTweens: instance -> property -> running color tween, so a live theme change can retarget it.
+local colorTweens = setmetatable({}, { __mode = "k" })
+local function trackTween(inst, props, t)
+	for property, value in pairs(props) do
+		if typeof(value) == "Color3" then
+			local list = colorTweens[inst]
+			if not list then
+				list = {}
+				colorTweens[inst] = list
+			end
+			local record = { tween = t, goal = value, props = props }
+			list[property] = record
+			t.Completed:Once(function()
+				if list[property] == record then
+					list[property] = nil
+					if next(list) == nil and colorTweens[inst] == list then
+						colorTweens[inst] = nil
+					end
+				end
+			end)
+		end
+	end
+end
+
 -- Short Quad-out tween (default 0.15s).
 local function tween(inst, props, duration)
 	local t = TweenService:Create(
@@ -235,6 +259,7 @@ local function tween(inst, props, duration)
 		TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
 		props
 	)
+	trackTween(inst, props, t)
 	t:Play()
 	return t
 end
@@ -352,6 +377,7 @@ local function tweenEx(inst, props, duration, style, direction)
 		TweenInfo.new(duration or 0.25, style or Enum.EasingStyle.Quint, direction or Enum.EasingDirection.Out),
 		props
 	)
+	trackTween(inst, props, t)
 	t:Play()
 	return t
 end
@@ -920,7 +946,17 @@ local function flushTheme()
 
 	-- Decides which theme key a property color belongs to: its stored tag wins, otherwise the first key whose old value matches.
 	local function handle(inst, prop)
-		local current = inst[prop]
+		-- While a color is animating, its goal (not the in-between value) says which theme key it is.
+		local running = colorTweens[inst]
+		local record = running and running[prop]
+		local current = record and record.goal or inst[prop]
+		if record then
+			for key in pairs(changed) do
+				if sameColor(Theme[key], current) then
+					return -- already heading to the new color
+				end
+			end
+		end
 		local tags = themeTags[inst]
 		local tagged = tags and tags[prop]
 		local found
@@ -937,6 +973,12 @@ local function flushTheme()
 			return
 		end
 		if changed[found] then
+			if record then
+				record.tween:Cancel()
+				for property, value in pairs(record.props) do
+					inst[property] = value
+				end
+			end
 			inst[prop] = Theme[found]
 		end
 		if not tags then
